@@ -2,9 +2,12 @@ package portd
 
 import (
 	"encoding/json"
+	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"sync"
 	"time"
 
@@ -55,6 +58,48 @@ func (reg *Registry) Register(entry *ServiceEntry) {
 	if err := reg.Save(); err != nil {
 		reg.logger.Warn("failed to persist registry", zap.Error(err))
 	}
+}
+
+// AllocateAndRegister picks the lowest free port within [start, end], reserves
+// it for entry, and stores the entry in the registry. A port is "free" if it is
+// not already registered AND the kernel allows binding it on host:port.
+// The chosen port is written into entry.Port and returned. Returns an error if
+// no port in the range is free.
+func (reg *Registry) AllocateAndRegister(entry *ServiceEntry, host string, start, end int) (int, error) {
+	reg.mu.Lock()
+
+	used := make(map[int]bool, len(reg.services))
+	for _, s := range reg.services {
+		used[s.Port] = true
+	}
+
+	allocated := 0
+	for p := start; p <= end; p++ {
+		if used[p] {
+			continue
+		}
+		l, err := net.Listen("tcp", net.JoinHostPort(host, strconv.Itoa(p)))
+		if err != nil {
+			continue
+		}
+		l.Close()
+		allocated = p
+		break
+	}
+
+	if allocated == 0 {
+		reg.mu.Unlock()
+		return 0, fmt.Errorf("no free port available in range %d-%d", start, end)
+	}
+
+	entry.Port = allocated
+	reg.services[entry.Name] = entry
+	reg.mu.Unlock()
+
+	if err := reg.Save(); err != nil {
+		reg.logger.Warn("failed to persist registry", zap.Error(err))
+	}
+	return allocated, nil
 }
 
 func (reg *Registry) Deregister(name string) {

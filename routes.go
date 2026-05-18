@@ -57,12 +57,15 @@ func AddRoute(svc *ServiceEntry) error {
 	RemoveRoute(svc.Name)
 
 	route := buildRouteJSON(svc)
-	routeBytes, err := json.Marshal(route)
+	// Wrap as array so Caddy can unmarshal into RouteList whether routes is
+	// nil or already populated. POSTing a single object fails when routes
+	// hasn't been initialized.
+	routeBytes, err := json.Marshal([]interface{}{route})
 	if err != nil {
 		return fmt.Errorf("failed to marshal route: %w", err)
 	}
 
-	path := fmt.Sprintf("/config/apps/http/servers/%s/routes", server)
+	path := fmt.Sprintf("/config/apps/http/servers/%s/routes/...", server)
 	resp, err := adminRequest("POST", path, bytes.NewReader(routeBytes))
 	if err != nil {
 		return fmt.Errorf("failed to add route: %w", err)
@@ -104,12 +107,12 @@ func AddLandingRoute() error {
 	}
 
 	route := buildLandingRouteJSON()
-	routeBytes, err := json.Marshal(route)
+	routeBytes, err := json.Marshal([]interface{}{route})
 	if err != nil {
 		return fmt.Errorf("failed to marshal landing route: %w", err)
 	}
 
-	path := fmt.Sprintf("/config/apps/http/servers/%s/routes", server)
+	path := fmt.Sprintf("/config/apps/http/servers/%s/routes/...", server)
 	resp, err = adminRequest("POST", path, bytes.NewReader(routeBytes))
 	if err != nil {
 		return fmt.Errorf("failed to add landing route: %w", err)
