@@ -1,8 +1,13 @@
 package portd
 
 import (
+	"encoding/json"
+	"fmt"
+	"net"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -144,6 +149,58 @@ func TestRegistryHealthTracking(t *testing.T) {
 	}
 	if got.FailCount != 0 {
 		t.Errorf("expected fail count 0, got %d", got.FailCount)
+	}
+}
+
+// Simultaneous changes must never leave a file that does not parse, nor one that
+// disagrees with the registry in memory.
+func TestRegistryConcurrentChangesKeepFileValid(t *testing.T) {
+	persistFile := filepath.Join(t.TempDir(), "registry.json")
+	reg := NewRegistry(persistFile, testLogger())
+
+	for round := 0; round < 200; round++ {
+		var wg sync.WaitGroup
+		for i := 0; i < 4; i++ {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				name := fmt.Sprintf("svc-%d%s", i, strings.Repeat("x", i*40))
+				reg.Register(&ServiceEntry{Name: name, Port: 9000 + i, Host: "127.0.0.1", Healthy: true})
+				if (round+i)%2 == 0 {
+					reg.Deregister(name)
+				}
+			}(i)
+		}
+		wg.Wait()
+
+		data, err := os.ReadFile(persistFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var saved map[string]*ServiceEntry
+		if err := json.Unmarshal(data, &saved); err != nil {
+			t.Fatalf("round %d: registry file is corrupt: %v", round, err)
+		}
+		if len(saved) != len(reg.List()) {
+			t.Fatalf("round %d: file has %d services, registry has %d", round, len(saved), len(reg.List()))
+		}
+	}
+}
+
+// On macOS a bind to 127.0.0.1:port succeeds while another process listens on
+// *:port, which is how Colima forwards container ports.
+func TestAllocateSkipsPortHeldOnWildcard(t *testing.T) {
+	holder, err := net.Listen("tcp4", "0.0.0.0:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holder.Close()
+	held := holder.Addr().(*net.TCPAddr).Port
+
+	reg := NewRegistry(filepath.Join(t.TempDir(), "registry.json"), testLogger())
+	port, err := reg.AllocateAndRegister(&ServiceEntry{Name: "svc", Host: "127.0.0.1"}, "127.0.0.1", held, held)
+	if err == nil {
+		t.Fatalf("allocated port %d, which another process is listening on", port)
 	}
 }
 

@@ -25,10 +25,14 @@ var (
 
 	// restoreOnce ensures restoreRoutes runs only on the first Start() per
 	// process. Caddy reloads its full config on every admin API mutation,
-	// which calls Stop()+Start() on every app. Without this guard,
-	// restoreRoutes would re-add the landing route on each reload,
-	// triggering yet another reload — an infinite loop.
+	// which calls Stop()+Start() on every app. Without this guard, every
+	// one of those reloads would check every route again.
 	restoreOnce sync.Once
+
+	// changeMu is held across each whole change: the registry update, the route
+	// update and the config reload that causes. Start and Stop run inside that
+	// reload, so they must never take it.
+	changeMu sync.Mutex
 )
 
 func init() {
@@ -59,7 +63,11 @@ func (PortdApp) CaddyModule() caddy.ModuleInfo {
 
 func (app *PortdApp) Provision(ctx caddy.Context) error {
 	app.logger = ctx.Logger()
-	app.registry = NewRegistry(app.PersistFile, app.logger)
+	return nil
+}
+
+func (app *PortdApp) Start() error {
+	app.registry = OpenRegistry(app.PersistFile, app.logger)
 
 	interval := time.Duration(app.HealthInterval)
 	if interval == 0 {
@@ -67,17 +75,9 @@ func (app *PortdApp) Provision(ctx caddy.Context) error {
 	}
 	app.health = NewHealthChecker(app.registry, interval, app.logger)
 
-	return nil
-}
-
-func (app *PortdApp) Start() error {
 	activeAppMu.Lock()
 	activeApp = app
 	activeAppMu.Unlock()
-
-	if err := app.registry.Load(); err != nil {
-		app.logger.Warn("failed to load persisted registry", zap.Error(err))
-	}
 
 	restoreOnce.Do(func() { go app.restoreRoutes() })
 	app.health.Start()
@@ -121,21 +121,36 @@ func (app *PortdApp) restoreRoutes() {
 		return
 	}
 
-	services := app.registry.List()
-	for _, svc := range services {
-		if err := AddRoute(svc); err != nil {
-			app.logger.Error("failed to restore route",
-				zap.String("name", svc.Name),
-				zap.Error(err),
-			)
-		} else {
-			app.logger.Info("restored route", zap.String("name", svc.Name))
-		}
+	for _, svc := range app.registry.List() {
+		app.restoreRoute(svc.Name)
 	}
 
-	if err := AddLandingRoute(); err != nil {
+	changeMu.Lock()
+	defer changeMu.Unlock()
+	if err := EnsureLandingRoute(); err != nil {
 		app.logger.Warn("failed to add landing page route", zap.Error(err))
 	}
+}
+
+// restoreRoute looks the service up again under the lock, because it may have
+// been removed or changed since the list was read. An unhealthy service gets its
+// route back from the health checker or when it next registers.
+func (app *PortdApp) restoreRoute(name string) {
+	changeMu.Lock()
+	defer changeMu.Unlock()
+
+	svc := app.registry.Get(name)
+	if svc == nil || !svc.Healthy {
+		return
+	}
+	if err := EnsureRoute(svc); err != nil {
+		app.logger.Error("failed to restore route",
+			zap.String("name", name),
+			zap.Error(err),
+		)
+		return
+	}
+	app.logger.Info("restored route", zap.String("name", name))
 }
 
 // PortdAdmin provides the admin API endpoints for portd.
@@ -177,11 +192,6 @@ func handleRegister(w http.ResponseWriter, r *http.Request) error {
 		return caddy.APIError{HTTPStatus: http.StatusMethodNotAllowed, Err: fmt.Errorf("method not allowed")}
 	}
 
-	app, err := getApp()
-	if err != nil {
-		return err
-	}
-
 	var req struct {
 		Name        string `json:"name"`
 		Port        int    `json:"port"`
@@ -201,6 +211,14 @@ func handleRegister(w http.ResponseWriter, r *http.Request) error {
 	}
 	if req.Port < 1 || req.Port > 65535 {
 		return caddy.APIError{HTTPStatus: http.StatusBadRequest, Err: fmt.Errorf("port must be between 1 and 65535")}
+	}
+
+	changeMu.Lock()
+	defer changeMu.Unlock()
+
+	app, err := getApp()
+	if err != nil {
+		return err
 	}
 
 	if req.Host == "" {
@@ -225,13 +243,18 @@ func handleRegister(w http.ResponseWriter, r *http.Request) error {
 	existing := app.registry.Get(req.Name)
 	if existing != nil {
 		if existing.Port == req.Port && existing.Host == req.Host {
-			// Idempotent re-registration: same name+port+host, refresh it
-			existing.RegisteredAt = time.Now().UTC()
-			existing.Healthy = true
-			existing.StripPrefix = stripPrefix
-			existing.HealthURI = req.HealthURI
-			if saveErr := app.registry.Save(); saveErr != nil {
-				app.logger.Warn("failed to persist registry", zap.Error(saveErr))
+			// Idempotent re-registration: same name+port+host, refresh it. Its
+			// route may be missing or have different settings.
+			updated := app.registry.Refresh(req.Name, func(svc *ServiceEntry) {
+				svc.RegisteredAt = time.Now().UTC()
+				svc.StripPrefix = stripPrefix
+				svc.HealthURI = req.HealthURI
+			})
+			if err := EnsureRoute(updated); err != nil {
+				return caddy.APIError{
+					HTTPStatus: http.StatusInternalServerError,
+					Err:        fmt.Errorf("failed to add route: %v", err),
+				}
 			}
 
 			w.Header().Set("Content-Type", "application/json")
@@ -252,8 +275,9 @@ func handleRegister(w http.ResponseWriter, r *http.Request) error {
 	app.registry.Register(entry)
 
 	// Add reverse proxy route to Caddy
-	if err := AddRoute(entry); err != nil {
+	if err := EnsureRoute(entry); err != nil {
 		app.registry.Deregister(req.Name)
+		RemoveRoute(req.Name) // a request that timed out may still have added it
 		return caddy.APIError{
 			HTTPStatus: http.StatusInternalServerError,
 			Err:        fmt.Errorf("failed to add route: %v", err),
@@ -280,18 +304,6 @@ func handleAllocate(w http.ResponseWriter, r *http.Request) error {
 		return caddy.APIError{HTTPStatus: http.StatusMethodNotAllowed, Err: fmt.Errorf("method not allowed")}
 	}
 
-	app, err := getApp()
-	if err != nil {
-		return err
-	}
-
-	if app.PortRangeStart == 0 || app.PortRangeEnd == 0 {
-		return caddy.APIError{
-			HTTPStatus: http.StatusServiceUnavailable,
-			Err:        fmt.Errorf("port_range not configured in Caddyfile"),
-		}
-	}
-
 	var req struct {
 		Name        string `json:"name"`
 		Host        string `json:"host,omitempty"`
@@ -308,6 +320,21 @@ func handleAllocate(w http.ResponseWriter, r *http.Request) error {
 		return caddy.APIError{HTTPStatus: http.StatusBadRequest, Err: fmt.Errorf("name must be alphanumeric with hyphens or underscores")}
 	}
 
+	changeMu.Lock()
+	defer changeMu.Unlock()
+
+	app, err := getApp()
+	if err != nil {
+		return err
+	}
+
+	if app.PortRangeStart == 0 || app.PortRangeEnd == 0 {
+		return caddy.APIError{
+			HTTPStatus: http.StatusServiceUnavailable,
+			Err:        fmt.Errorf("port_range not configured in Caddyfile"),
+		}
+	}
+
 	if req.Host == "" {
 		req.Host = "127.0.0.1"
 	}
@@ -316,8 +343,17 @@ func handleAllocate(w http.ResponseWriter, r *http.Request) error {
 		stripPrefix = *req.StripPrefix
 	}
 
-	// Idempotent: if name already registered, return its existing port.
-	if existing := app.registry.Get(req.Name); existing != nil {
+	// Idempotent: if name already registered, return its existing port, putting
+	// the route back if it is missing.
+	if existing := app.registry.Refresh(req.Name, func(svc *ServiceEntry) {
+		svc.RegisteredAt = time.Now().UTC()
+	}); existing != nil {
+		if err := EnsureRoute(existing); err != nil {
+			return caddy.APIError{
+				HTTPStatus: http.StatusInternalServerError,
+				Err:        fmt.Errorf("failed to add route: %v", err),
+			}
+		}
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]interface{}{
 			"status": "allocated",
@@ -342,8 +378,9 @@ func handleAllocate(w http.ResponseWriter, r *http.Request) error {
 		return caddy.APIError{HTTPStatus: http.StatusServiceUnavailable, Err: err}
 	}
 
-	if err := AddRoute(entry); err != nil {
+	if err := EnsureRoute(entry); err != nil {
 		app.registry.Deregister(req.Name)
+		RemoveRoute(req.Name) // a request that timed out may still have added it
 		return caddy.APIError{
 			HTTPStatus: http.StatusInternalServerError,
 			Err:        fmt.Errorf("failed to add route: %v", err),
@@ -371,11 +408,6 @@ func handleDeregister(w http.ResponseWriter, r *http.Request) error {
 		return caddy.APIError{HTTPStatus: http.StatusMethodNotAllowed, Err: fmt.Errorf("method not allowed")}
 	}
 
-	app, err := getApp()
-	if err != nil {
-		return err
-	}
-
 	var req struct {
 		Name string `json:"name"`
 	}
@@ -386,14 +418,18 @@ func handleDeregister(w http.ResponseWriter, r *http.Request) error {
 		return caddy.APIError{HTTPStatus: http.StatusBadRequest, Err: fmt.Errorf("name is required")}
 	}
 
+	changeMu.Lock()
+	defer changeMu.Unlock()
+
+	app, err := getApp()
+	if err != nil {
+		return err
+	}
+
 	if app.registry.Get(req.Name) == nil {
 		return caddy.APIError{HTTPStatus: http.StatusNotFound, Err: fmt.Errorf("service '%s' not registered", req.Name)}
 	}
 
-	// Mutate registry BEFORE removing the route. RemoveRoute triggers a
-	// full caddy config reload, which creates a new PortdApp instance that
-	// re-loads the registry from disk. If we deregister after that, the
-	// file would still contain this entry when the new app loads.
 	app.registry.Deregister(req.Name)
 
 	// Remove route from Caddy (ignore errors — route may already be gone)

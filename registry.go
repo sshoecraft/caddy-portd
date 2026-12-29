@@ -34,7 +34,16 @@ type Registry struct {
 	services    map[string]*ServiceEntry
 	persistFile string
 	logger      *zap.Logger
+
+	// saveMu keeps file writes in order, so that the last one to finish holds
+	// the latest state.
+	saveMu sync.Mutex
 }
+
+var (
+	registriesMu sync.Mutex
+	registries   = map[string]*Registry{}
+)
 
 func NewRegistry(persistFile string, logger *zap.Logger) *Registry {
 	if persistFile == "" {
@@ -51,18 +60,83 @@ func NewRegistry(persistFile string, logger *zap.Logger) *Registry {
 	}
 }
 
+// OpenRegistry returns the process's registry for persistFile, reading the file
+// only the first time. Every route change reloads Caddy's config and starts a new
+// PortdApp; if each one read the file again, a reload could drop a change that
+// was still being made, along with health state that is not in the file.
+func OpenRegistry(persistFile string, logger *zap.Logger) *Registry {
+	reg := NewRegistry(persistFile, logger)
+
+	registriesMu.Lock()
+	defer registriesMu.Unlock()
+
+	if existing := registries[reg.persistFile]; existing != nil {
+		existing.mu.Lock()
+		existing.logger = logger
+		existing.mu.Unlock()
+		return existing
+	}
+
+	if err := reg.Load(); err != nil {
+		// The next save replaces the file, so keep what could not be read.
+		aside := fmt.Sprintf("%s.unreadable-%d", reg.persistFile, time.Now().Unix())
+		logger.Error("failed to load persisted registry, starting empty",
+			zap.String("kept_as", aside),
+			zap.Error(err),
+			zap.NamedError("keep_error", os.Rename(reg.persistFile, aside)),
+		)
+	}
+	registries[reg.persistFile] = reg
+	return reg
+}
+
 func (reg *Registry) Register(entry *ServiceEntry) {
 	reg.mu.Lock()
-	reg.services[entry.Name] = entry
+	stored := *entry
+	reg.services[entry.Name] = &stored
 	reg.mu.Unlock()
-	if err := reg.Save(); err != nil {
-		reg.logger.Warn("failed to persist registry", zap.Error(err))
+	reg.persist()
+}
+
+// Refresh marks a registered service healthy and applies change to its entry. It
+// returns the updated entry, or nil if the name is not registered.
+func (reg *Registry) Refresh(name string, change func(entry *ServiceEntry)) *ServiceEntry {
+	reg.mu.Lock()
+	entry := reg.services[name]
+	if entry == nil {
+		reg.mu.Unlock()
+		return nil
 	}
+	entry.Healthy = true
+	entry.FailCount = 0
+	change(entry)
+	updated := *entry
+	reg.mu.Unlock()
+	reg.persist()
+	return &updated
+}
+
+// portInUse reports whether something already holds host:port. Binding alone
+// does not tell: macOS allows a bind to 127.0.0.1:port while another process
+// listens on *:port, which is how container ports are forwarded to the host.
+func portInUse(host string, port int) bool {
+	addr := net.JoinHostPort(host, strconv.Itoa(port))
+	conn, err := net.DialTimeout("tcp", addr, 250*time.Millisecond)
+	if err == nil {
+		conn.Close()
+		return true
+	}
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		return true
+	}
+	listener.Close()
+	return false
 }
 
 // AllocateAndRegister picks the lowest free port within [start, end], reserves
 // it for entry, and stores the entry in the registry. A port is "free" if it is
-// not already registered AND the kernel allows binding it on host:port.
+// not already registered AND nothing holds it on host:port.
 // The chosen port is written into entry.Port and returned. Returns an error if
 // no port in the range is free.
 func (reg *Registry) AllocateAndRegister(entry *ServiceEntry, host string, start, end int) (int, error) {
@@ -78,11 +152,9 @@ func (reg *Registry) AllocateAndRegister(entry *ServiceEntry, host string, start
 		if used[p] {
 			continue
 		}
-		l, err := net.Listen("tcp", net.JoinHostPort(host, strconv.Itoa(p)))
-		if err != nil {
+		if portInUse(host, p) {
 			continue
 		}
-		l.Close()
 		allocated = p
 		break
 	}
@@ -93,12 +165,11 @@ func (reg *Registry) AllocateAndRegister(entry *ServiceEntry, host string, start
 	}
 
 	entry.Port = allocated
-	reg.services[entry.Name] = entry
+	stored := *entry
+	reg.services[entry.Name] = &stored
 	reg.mu.Unlock()
 
-	if err := reg.Save(); err != nil {
-		reg.logger.Warn("failed to persist registry", zap.Error(err))
-	}
+	reg.persist()
 	return allocated, nil
 }
 
@@ -106,24 +177,30 @@ func (reg *Registry) Deregister(name string) {
 	reg.mu.Lock()
 	delete(reg.services, name)
 	reg.mu.Unlock()
-	if err := reg.Save(); err != nil {
-		reg.logger.Warn("failed to persist registry", zap.Error(err))
-	}
+	reg.persist()
 }
 
+// Get returns a copy of the named entry, or nil if it is not registered.
 func (reg *Registry) Get(name string) *ServiceEntry {
 	reg.mu.RLock()
 	defer reg.mu.RUnlock()
-	return reg.services[name]
+	entry := reg.services[name]
+	if entry == nil {
+		return nil
+	}
+	found := *entry
+	return &found
 }
 
+// List returns copies of all entries, sorted by name.
 func (reg *Registry) List() []*ServiceEntry {
 	reg.mu.RLock()
 	defer reg.mu.RUnlock()
 
 	entries := make([]*ServiceEntry, 0, len(reg.services))
 	for _, entry := range reg.services {
-		entries = append(entries, entry)
+		listed := *entry
+		entries = append(entries, &listed)
 	}
 	sort.Slice(entries, func(i, j int) bool {
 		return entries[i].Name < entries[j].Name
@@ -131,14 +208,23 @@ func (reg *Registry) List() []*ServiceEntry {
 	return entries
 }
 
+// SetHealthy records a health result, saving it only when the state changes.
 func (reg *Registry) SetHealthy(name string, healthy bool) {
 	reg.mu.Lock()
-	defer reg.mu.Unlock()
-	if entry, ok := reg.services[name]; ok {
-		entry.Healthy = healthy
-		if healthy {
-			entry.FailCount = 0
-		}
+	entry, ok := reg.services[name]
+	if !ok {
+		reg.mu.Unlock()
+		return
+	}
+	changed := entry.Healthy != healthy
+	entry.Healthy = healthy
+	if healthy {
+		entry.FailCount = 0
+	}
+	reg.mu.Unlock()
+
+	if changed {
+		reg.persist()
 	}
 }
 
@@ -152,7 +238,21 @@ func (reg *Registry) IncrementFail(name string) int {
 	return 0
 }
 
+func (reg *Registry) persist() {
+	if err := reg.Save(); err != nil {
+		reg.mu.RLock()
+		logger := reg.logger
+		reg.mu.RUnlock()
+		logger.Warn("failed to persist registry", zap.Error(err))
+	}
+}
+
+// Save writes the registry to a temporary file and renames it into place, so the
+// persisted file is always one complete version.
 func (reg *Registry) Save() error {
+	reg.saveMu.Lock()
+	defer reg.saveMu.Unlock()
+
 	reg.mu.RLock()
 	data, err := json.MarshalIndent(reg.services, "", "  ")
 	reg.mu.RUnlock()
@@ -164,7 +264,28 @@ func (reg *Registry) Save() error {
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return err
 	}
-	return os.WriteFile(reg.persistFile, data, 0644)
+	tmp, err := os.CreateTemp(dir, filepath.Base(reg.persistFile)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name()) // already renamed away on success
+
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(0644); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), reg.persistFile)
 }
 
 func (reg *Registry) Load() error {
@@ -181,13 +302,17 @@ func (reg *Registry) Load() error {
 		return err
 	}
 
-	reg.mu.Lock()
-	reg.services = services
-	if reg.services == nil {
-		reg.services = make(map[string]*ServiceEntry)
+	loaded := make(map[string]*ServiceEntry, len(services))
+	for name, entry := range services {
+		if entry != nil {
+			loaded[name] = entry
+		}
 	}
+
+	reg.mu.Lock()
+	reg.services = loaded
 	reg.mu.Unlock()
 
-	reg.logger.Info("loaded persisted registry", zap.Int("count", len(services)))
+	reg.logger.Info("loaded persisted registry", zap.Int("count", len(loaded)))
 	return nil
 }

@@ -155,8 +155,8 @@ ExecStopPost=/usr/bin/curl -s -X DELETE http://localhost:2019/portd/deregister \
 - **Automatic reverse proxy routes** — register a name and port, get a route
 - **Prefix stripping** — `/solar/api/status` forwards to `localhost:8080/api/status`
 - **Health checking** — optional periodic checks with automatic route removal/restoration
-- **Persistence** — registry survives Caddy restarts
-- **Idempotent registration** — re-registering the same name+port refreshes the entry
+- **Persistence** — registry survives Caddy restarts; the file is read only when Caddy starts, so use the API rather than editing it while Caddy runs
+- **Idempotent registration** — re-registering the same name+port refreshes the entry and restores its route if it is missing
 - **Landing page** — root path lists all registered services with links
 - **Collision detection** — duplicate names return 409
 
